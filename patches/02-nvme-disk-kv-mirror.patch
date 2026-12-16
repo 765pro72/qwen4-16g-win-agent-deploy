@@ -1,0 +1,337 @@
+﻿diff --git a/core/config.cpp b/core/config.cpp
+index e392fbe..5a975fe 100644
+--- a/core/config.cpp
++++ b/core/config.cpp
+@@ -859,6 +859,15 @@ const std::vector<ConfigOpt>& config_opts() {
+                 "                                    plus one step; a full mirror evicts the prefix cache, then\n"
+                 "                                    preempts",
+                 &Config::kv_host_tokens, 0, INT64_MAX, "0 (--max-num-seqs x --max-model-len)"),
++        opt_str_enum("--kv-host-backing", "MODE",
++                "pinned (default) | disk -- where the streamed KV host mirror\n"
++                "                                    lives. disk maps an NVMe file (0 bytes pinned RAM, 32 MiB\n"
++                "                                    pinned DMA bounce buffer)",
++                &Config::kv_host_backing, { "pinned", "disk" }, "pinned or disk"),
++        opt_str("--kv-disk-path", "PATH",
++                "with --kv-host-backing disk: file path for the NVMe KV mirror\n"
++                "                                    (defaults to <disk-tier>/kv_mirror.bin)",
++                &Config::kv_disk_path, "(auto)"),
+         opt_custom("--host-pool-mib", "N",
+                 "pinned host tier for weights, in all: the ranks of a model\n"
+                 "                                    pin equal shares of it (N / --tp each)",
+diff --git a/core/engine_bringup.cpp b/core/engine_bringup.cpp
+index 27ece76..f1cf226 100644
+--- a/core/engine_bringup.cpp
++++ b/core/engine_bringup.cpp
+@@ -3139,7 +3139,18 @@ int expert_tier_admission(const Config& cfg, int64_t pins, int64_t ram_store,
+     in.pins = pins;
+     in.ram_store = ram_store;
+     in.relay_scratch = relay_scratch;
+-    in.misc = kHostMiscAllowance + cfg.prefix_cache_mib * ((int64_t)1 << 20);
++    int64_t misc_allow = kHostMiscAllowance;
++    if (const char* env = std::getenv("BRILLIANCE_HOST_MISC_MIB")) {
++        char* end = nullptr;
++        const long long mib = std::strtoll(env, &end, 10);
++        if (end && end != env && mib >= 512 && mib <= 32768) misc_allow = mib << 20;
++    }
++    if (const char* env = std::getenv("BRILLIANCE_HOST_FLOOR_MIB")) {
++        char* end = nullptr;
++        const long long mib = std::strtoll(env, &end, 10);
++        if (end && end != env && mib >= 1024 && mib <= 65536) in.floor = mib << 20;
++    }
++    in.misc = misc_allow + cfg.prefix_cache_mib * ((int64_t)1 << 20);
+ #if defined(_WIN32)
+     const HostAdmitOut o = host_admit(in, cap);
+ #else
+diff --git a/core/kvstream/mirror.cpp b/core/kvstream/mirror.cpp
+index 39c412d..f54be44 100644
+--- a/core/kvstream/mirror.cpp
++++ b/core/kvstream/mirror.cpp
+@@ -1,5 +1,6 @@
+ /* mirror.cpp -- see mirror.h. */
+ #include "kvstream/mirror.h"
++#include "kvstream/disk.h"
+ 
+ #include <sys/mman.h>
+ 
+@@ -95,7 +96,8 @@ KVStreamCost KVStreamStore::cost(const std::vector<KVGroupPlan>& plans, int64_t
+         const int64_t blocks = context_blocks(p, max_ctx, max_seqs);
+         const int64_t slots  = std::min(resident_blocks(p), blocks);
+         if (blocks <= 0 || slots <= 0) continue;
+-        c.host_bytes += blocks * p.bytes_per_block;
++        /* Disk-backed mirrors use 0 bytes of pinned host RAM (only a 32 MiB bounce buffer). */
++        c.host_bytes += disk_backing_ ? (33LL << 20) : blocks * p.bytes_per_block;
+         c.map_bytes  += kvstream_map_bytes(blocks, slots, p.n_layers);
+         ++c.groups;
+     }
+@@ -115,16 +117,30 @@ int KVStreamStore::alloc(const std::vector<KVGroupPlan>& plans, int64_t max_ctx,
+         m.block_bytes       = p.layer_bytes_per_block();
+         m.host_layer_stride = blocks * m.block_bytes;
+         m.host_bytes        = blocks * p.bytes_per_block;
+-        m.host = static_cast<uint8_t*>(host_alloc.alloc(m.host_bytes, RAD_MEM_HOST_MAPPED));
+-        if (!m.host) {
+-            RAD_ERR("KV group '%s': the host mirror of %s (%lld blocks of %s) could not be "
+-                    "allocated", p.name.c_str(), humanb(m.host_bytes).c_str(), (long long)blocks,
+-                    humanb(p.bytes_per_block).c_str());
+-            release(host_alloc);
+-            return RAD_E_NOMEM;
++        const int64_t layers_alloc = p.n_layers > 0 ? p.n_layers : 1;
++        if (disk_backing_) {
++            std::string path = disk_path_;
++            if (path.empty()) path = "kv_mirror_" + p.name + ".bin";
++            m.host = kvstream_disk_alloc(path, m.host_bytes, m.host_layer_stride, m.block_bytes,
++                                         blocks, slots, layers_alloc, host_alloc);
++            if (!m.host) {
++                RAD_ERR("KV group '%s': disk-backed host mirror of %s at '%s' could not be mapped",
++                        p.name.c_str(), humanb(m.host_bytes).c_str(), path.c_str());
++                release(host_alloc);
++                return RAD_E_NOMEM;
++            }
++        } else {
++            m.host = static_cast<uint8_t*>(host_alloc.alloc(m.host_bytes, RAD_MEM_HOST_MAPPED));
++            if (!m.host) {
++                RAD_ERR("KV group '%s': the host mirror of %s (%lld blocks of %s) could not be "
++                        "allocated", p.name.c_str(), humanb(m.host_bytes).c_str(), (long long)blocks,
++                        humanb(p.bytes_per_block).c_str());
++                release(host_alloc);
++                return RAD_E_NOMEM;
++            }
++            /* A block nothing has written is still copied in on a miss, so its bytes must be defined. */
++            std::memset(m.host, 0, (size_t)m.host_bytes);
+         }
+-        /* A block nothing has written is still copied in on a miss, so its bytes must be defined. */
+-        std::memset(m.host, 0, (size_t)m.host_bytes);
+ 
+         /* One reservation for all of the group's maps, from the KV pool so its report names them. */
+         const int64_t layers = p.n_layers > 0 ? p.n_layers : 1;
+@@ -135,7 +151,8 @@ int KVStreamStore::alloc(const std::vector<KVGroupPlan>& plans, int64_t max_ctx,
+         if (!at) {
+             RAD_ERR("KV group '%s': its residency map and ring bookkeeping (%s) did not fit the "
+                     "KV pool", p.name.c_str(), humanb(map_bytes).c_str());
+-            host_alloc.free(m.host, RAD_MEM_HOST_MAPPED);
++            if (disk_backing_) kvstream_disk_free(m.host, host_alloc);
++            else host_alloc.free(m.host, RAD_MEM_HOST_MAPPED);
+             release(host_alloc);
+             return RAD_E_NOMEM;
+         }
+@@ -169,6 +186,8 @@ int KVStreamStore::init(const std::vector<KVGroupPlan>& plans, RadStream s) {
+         if (rc == RAD_OK) rc = rad_memset_async(m->slot_block, 0xff, lay.slot_block_bytes, s);
+         if (rc == RAD_OK) rc = rad_memset_async(m->slot_state, 0, lay.slot_state_bytes, s);
+         if (rc == RAD_OK) rc = rad_memset_async(m->ctl, 0, lay.ctl_bytes, s);
++        if (rc == RAD_OK && kvstream_is_disk(m->host))
++            kvstream_disk_reset_maps(m->host, /*reset_ctl=*/true);
+         if (rc != RAD_OK) {
+             RAD_ERR("KV group '%s': the residency map could not be initialised: %s",
+                     p.name.c_str(), rad_dev_last_error());
+@@ -181,7 +200,8 @@ int KVStreamStore::init(const std::vector<KVGroupPlan>& plans, RadStream s) {
+ void KVStreamStore::release(MemAllocator& host_alloc) {
+     for (auto& m : maps_) {
+         if (!m.host) continue;
+-        host_alloc.free(m.host, RAD_MEM_HOST_MAPPED);
++        if (kvstream_is_disk(m.host)) kvstream_disk_free(m.host, host_alloc);
++        else host_alloc.free(m.host, RAD_MEM_HOST_MAPPED);
+         /* Cleared, so a second call is a no-op. */
+         m = Map{};
+     }
+diff --git a/core/kvstream/mirror.h b/core/kvstream/mirror.h
+index edc2af5..f00bb59 100644
+--- a/core/kvstream/mirror.h
++++ b/core/kvstream/mirror.h
+@@ -71,6 +71,13 @@ public:
+     void    set_host_tokens(int64_t tokens) { host_tokens_ = tokens > 0 ? tokens : 0; }
+     int64_t host_tokens() const { return host_tokens_; }
+ 
++    /* --kv-host-backing disk: back the host mirror in an NVMe memory-mapped file (0 pinned RAM). */
++    void set_disk_backing(bool on, const std::string& path) {
++        disk_backing_ = on;
++        disk_path_ = path;
++    }
++    bool disk_backing() const { return disk_backing_; }
++
+     void set_map(int32_t group, const Map& m);
+     const Map* map(int32_t group) const;
+ 
+@@ -108,6 +115,8 @@ public:
+ private:
+     std::vector<int64_t>  resident_tokens_;   /* by group handle: its pool's depth in tokens */
+     int64_t               host_tokens_ = 0;   /* set_host_tokens(); 0 is no budget */
++    bool                  disk_backing_ = false;
++    std::string           disk_path_;
+     std::vector<Map>      maps_;              /* set_map(), by group handle */
+     MemAllocator*         host_alloc_ = nullptr; /* allocator that backed maps_[].host */
+     std::atomic<uint64_t> misses_{0};         /* note_traffic() */
+diff --git a/core/mem/kv.cpp b/core/mem/kv.cpp
+index c965181..6805548 100644
+--- a/core/mem/kv.cpp
++++ b/core/mem/kv.cpp
+@@ -109,6 +109,12 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
+      * this many tokens shared by every sequence, not max_seqs full contexts. Inert unless a group
+      * is capped to a ring (cap_resident_tokens). */
+     stream_.set_host_tokens(cfg.kv_host_tokens);
++    {
++        const bool disk_on = (cfg.kv_host_backing == "disk");
++        std::string dpath = cfg.kv_disk_path;
++        if (disk_on && dpath.empty()) dpath = "kv_mirror.bin";
++        stream_.set_disk_backing(disk_on, dpath);
++    }
+ 
+     if (groups.empty()) {
+         RAD_ERR("KV manager: no KV groups were declared; the architecture plugin declares at "
+diff --git a/core/rad_core.h b/core/rad_core.h
+index 05f2bff..96b8e43 100644
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -1431,6 +1431,10 @@ struct Config {
+      * floor beside it, are sized for N instead of max_seqs x max_ctx (kvstream_id_blocks). 0 is
+      * that product. Refused below max_ctx plus one step; ignored without --kv-resident. */
+     int64_t kv_host_tokens = 0;
++    /* --kv-host-backing: pinned (default) | disk (NVMe memory-mapped mirror, 0 pinned RAM). */
++    std::string kv_host_backing = "pinned";
++    /* --kv-disk-path: optional path for the NVMe KV mirror file (defaults to disk-tier). */
++    std::string kv_disk_path;
+     /* Derived: whether a group streams, set by kvstream_cap_probe before the pool is sized (a
+      * streamed group's ceiling is its ring and stage, not its cache); the KV MiB rounding reads it. */
+     bool kv_streams = false;
+diff --git a/core/runtime/issue.cpp b/core/runtime/issue.cpp
+index 324e9cb..b26692c 100644
+--- a/core/runtime/issue.cpp
++++ b/core/runtime/issue.cpp
+@@ -21,6 +21,7 @@
+ #include "ctx.h"
+ #include "device/device.h"
+ #include "kvstream/bind.h"
++#include "kvstream/disk.h"
+ #include "util/simd.h"
+ #include "wtab.h"
+ #if defined(_WIN32)
+@@ -648,7 +649,7 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+     if (n <= 0) return RAD_OK;
+     /* The adapter ops run in the gemm's domain and read the pools, which are device buffers: on a
+      * card that is the device domain, and on the host backend every domain is host memory. */
+-    const int dom = (int)op_domain_[h].load(std::memory_order_relaxed);
++    int dom = (int)op_domain_[h].load(std::memory_order_relaxed);
+     if (dom != RAD_DOMAIN_DEVICE && !device_is_host())
+         return abort_step_msg(h, RAD_E_UNSUPPORTED,
+                               "a LoRA-targeted gemm was placed on the host, and the adapter pools "
+@@ -799,7 +800,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+         fatal_issue(h, n, "falls outside every band of the op's bucket table -- the declared "
+                           "range does not cover the value the run phase issued at");
+ 
+-    const int dom = (int)op_domain_[h].load(std::memory_order_relaxed);
++    int dom = (int)op_domain_[h].load(std::memory_order_relaxed);
+     IssuePlan& ip = issue_table_[(size_t)p.plan_off + (size_t)b * RAD_N_DOMAINS + (size_t)dom];
+     if (!ip.launch)
+         fatal_issue(h, n, dom == RAD_DOMAIN_HOST
+@@ -1152,8 +1153,31 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+      *
+      * The device caches host-arena memory, so rad_dev_host_wrote after the launch makes the
+      * host's writes visible to later kernels. */
++    /* Disk-backed KV stream intercept: route kv_resolve and streamed KV stores through host bounce
++     * callbacks (still executing the unmodified GPU store kernel via a 32 MiB pinned bounce buffer),
++     * so 1M-context NVMe mirrors use 0 bytes of pinned RAM and still replay cleanly on kTapeHost. */
++    RadLaunchFn launch_fn = ip.launch;
++    bool disk_kv_intercept = false;
++    if (kvstream_disk_active() && p.info) {
++        const std::string& opname = p.info->op;
++        if (opname == "kv_resolve" && n_opd >= 7 && kvstream_is_disk(t[6].data)) {
++            dom = RAD_DOMAIN_HOST;
++            launch_fn = kvstream_disk_resolve_launch;
++            disk_kv_intercept = true;
++        } else if (opname == "kv_store_streamed" && n_opd >= 6 && kvstream_is_disk(t[5].data)) {
++            dom = RAD_DOMAIN_HOST;
++            launch_fn = kvstream_disk_store_thunk(ip.launch, false);
++            disk_kv_intercept = true;
++        } else if (opname == "qk_norm_rope_gate_kv_store_streamed" && n_opd >= 14 &&
++                   kvstream_is_disk(t[13].data)) {
++            dom = RAD_DOMAIN_HOST;
++            launch_fn = kvstream_disk_store_thunk(ip.launch, true);
++            disk_kv_intercept = true;
++        }
++    }
++
+     const bool touch0[2] = { host_touch_pending_[0], host_touch_pending_[1] };
+-    if (dom == RAD_DOMAIN_HOST) {
++    if (dom == RAD_DOMAIN_HOST && !disk_kv_intercept) {
+         /* Timed apart from the op: it is the cost of stopping the pipeline. */
+         if (profiling_) {
+             const auto j0 = std::chrono::steady_clock::now();
+@@ -1239,10 +1263,10 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+         tape_cut();
+         TapeHost th;
+         th.h = h;
+-        th.launch = ip.launch;
++        th.launch = launch_fn;
+         th.args = ip.args;
+         th.n = n;
+-        th.drain = host_join_drains(opd, n_opd);
++        th.drain = !disk_kv_intercept && host_join_drains(opd, n_opd);
+         th.touch[0] = touch0[0];
+         th.touch[1] = touch0[1];
+         th.rp = rowpf;
+@@ -1299,7 +1323,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+          * measure nothing. It includes page faults and link reads, which can make a host op (e.g.
+          * the PLE gather) the most expensive thing in the step. */
+         const auto t0 = std::chrono::steady_clock::now();
+-        s = ip.launch(la, cur_stream());
++        s = launch_fn(la, cur_stream());
+         const auto t1 = std::chrono::steady_clock::now();
+         prof_ms_[(size_t)h] +=
+             std::chrono::duration<double, std::milli>(t1 - t0).count();
+@@ -1313,17 +1337,17 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+             ps.op = (int32_t)h;
+             ps.lane = (uint8_t)lane_;
+             rad_event_record(ps.a, cur_stream());
+-            s = ip.launch(la, cur_stream());
++            s = launch_fn(la, cur_stream());
+             rad_event_record(ps.b, cur_stream());
+         } else {
+             prof_overflowed_ = true;
+-            s = ip.launch(la, cur_stream());
++            s = launch_fn(la, cur_stream());
+         }
+     /* Rank 0 only: per-Ctx accumulators avoid cross-context races, and reporting only on rank 0
+      * keeps tensor-parallel ranks from duplicating stderr output. */
+     } else if (g_dbg_issue && rank() == 0) {
+         const auto ta = std::chrono::steady_clock::now();
+-        s = ip.launch(la, cur_stream());
++        s = launch_fn(la, cur_stream());
+         const auto tb = std::chrono::steady_clock::now();
+         using us = std::chrono::duration<double, std::micro>;
+         dbg_iss_own_ += us(ta - t_iss0).count();
+@@ -1370,7 +1394,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+             dbg_iss_lau_p_ = dbg_iss_lau_;
+         }
+     } else {
+-        s = ip.launch(la, cur_stream());
++        s = launch_fn(la, cur_stream());
+     }
+     if (peer) rad_dev_peer_launch(0);
+ #if defined(_WIN32)
+diff --git a/win/os/host_budget.cpp b/win/os/host_budget.cpp
+index 40f6e9c..7bae046 100644
+--- a/win/os/host_budget.cpp
++++ b/win/os/host_budget.cpp
+@@ -2,6 +2,7 @@
+ #include "../../core/device/pin_cap.h"
+ 
+ #include <cstdio>
++#include <cstdlib>
+ 
+ namespace rad::hb {
+ 
+@@ -96,7 +97,15 @@ struct Room {
+     }
+ };
+ 
+-int64_t host_floor(const Policy& policy) { return std::max(policy.floor, kDefaultHostFloor); }
++int64_t host_floor(const Policy& policy) {
++    int64_t def = kDefaultHostFloor;
++    if (const char* env = std::getenv("BRILLIANCE_HOST_FLOOR_MIB")) {
++        char* end = nullptr;
++        const long long mib = std::strtoll(env, &end, 10);
++        if (end && end != env && mib >= 1024 && mib <= 65536) def = mib << 20;
++    }
++    return std::max(policy.floor, def);
++}
+ 
+ Cap pin_cap(const Snapshot& machine, const Policy& policy) {
+     Bytes cap = machine.shared_budget;

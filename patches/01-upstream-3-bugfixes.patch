@@ -1,0 +1,128 @@
+diff --git a/win/device/hipnative.cpp b/win/device/hipnative.cpp
+index 01f6329..3b1026f 100644
+--- a/win/device/hipnative.cpp
++++ b/win/device/hipnative.cpp
+@@ -2293,5 +2293,5 @@ int n_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadC
+             return RAD_E_INVAL;
+     hipStream_t hs = (hipStream_t)s;
+-    if (copy_kernels()) {
++    if (copy_kernels() || n > 1) {
+         if (brl_hip_copy_ranges(d, f, (uint64_t)prefix, ranges, n, s) < 0)
+             return hip_fail(hipGetLastError(), "brl_copy_ranges (the ranged copy's kernel)");
+diff --git a/core/kvstream/stage.cpp b/core/kvstream/stage.cpp
+index ffe8744..bb75058 100644
+--- a/core/kvstream/stage.cpp
++++ b/core/kvstream/stage.cpp
+@@ -74,4 +74,5 @@ struct StageState {
+     StageSrc   src;
+     bool       warned_ride = false;
++    std::vector<uint8_t> staged_dirty;
+ };
+ 
+@@ -149,5 +150,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
+         KVPoolBinding* kb = c->kv_binding(b->kv[i].group);
+         if (!kb || !kb->has_stage) continue;
+-        const bool was_stage = kb->depth == 1;
++        const int grp = b->kv[i].group;
++        const bool was_dirty = grp >= 0 && (size_t)grp < st.staged_dirty.size() &&
++                               st.staged_dirty[(size_t)grp] != 0;
+         kv_binding_enter(*kb, kv_pass_view(b->phase, b->n_tok, b->n_seq, b->n_spec));
+         /* Back on the ring after a staged pass, the residency maps describe bytes the stage has
+@@ -159,5 +162,6 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
+          * every stream with a stage: bringup gives a stream whose ring covers its context no
+          * mirror, no resolve and no stage. */
+-        if (was_stage && kb->depth == 0) {
++        if (was_dirty && kb->depth == 0) {
++            st.staged_dirty[(size_t)grp] = 0;
+             const RadKVStream* ks = b->kv[i].stream;
+             const int64_t bb     = ks->block_bytes;
+@@ -366,4 +370,9 @@ void count_stage(Ctx* c, StageState& st, int group, int layer, int64_t bytes) {
+     st.last_layer = layer;
+     st.last_group = group;
++    if (group >= 0) {
++        if ((size_t)group >= st.staged_dirty.size())
++            st.staged_dirty.resize((size_t)group + 1, 0);
++        st.staged_dirty[(size_t)group] = 1;
++    }
+     st.pass.layers += 1;
+     st.pass.bytes  += (uint64_t)bytes;
+diff --git a/core/place/mover.cpp b/core/place/mover.cpp
+index 2367fa8..9cef278 100644
+--- a/core/place/mover.cpp
++++ b/core/place/mover.cpp
+@@ -2545,7 +2545,74 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
+                 cp.slab.add_free(to);
+                 to = -1;
+             }
+-            const int64_t g = to < 0 ? cp.pool.take() : -1;
++            int64_t g = to < 0 ? cp.pool.take() : -1;
++            if (to < 0 && g < 0) {
++                /* Fallback A: drop a fixed-VRAM unit that already keeps its HostPinned copy. */
++                int32_t victim = -1;
++                float best_heat = 1e30f;
++                for (int32_t v = 0; v < (int32_t)unit_.size(); ++v) {
++                    const UnitState& vs = unit_[(size_t)v];
++                    if (vs.klass != us.klass || vs.slab_slot < 0 || vs.slab_slot >= cp.n_fixed ||
++                        vs.pool_slot < 0 || copying_[(size_t)v])
++                        continue;
++                    const float h = heat ? heat->heat(v) : 0.0f;
++                    if (victim < 0 || h < best_heat) {
++                        victim = v;
++                        best_heat = h;
++                    }
++                }
++                if (victim >= 0) {
++                    UnitState& vs = unit_[(size_t)victim];
++                    to = vs.slab_slot;
++                    vs.slab_slot = -1;
++                    vs.tier = Tier::HostPinned;
++                    vs.site = Site::DeviceZeroCopy;
++                    republish(victim);
++                    ++stats_.demotions;
++                    ++stats_.dropped;
++                    if (heat) {
++                        heat->set_tier(victim, Tier::HostPinned);
++                        heat->set_busy(victim, false);
++                    }
++                }
++            }
++            if (to < 0 && g < 0) {
++                /* Fallback B: relabel a cold HostPinned-only unit back to SSD to free a pool slot. */
++                int32_t victim = -1;
++                float best_heat = 1e30f;
++                for (int32_t v = 0; v < (int32_t)unit_.size(); ++v) {
++                    const UnitState& vs = unit_[(size_t)v];
++                    if (vs.klass != us.klass || vs.tier != Tier::HostPinned || vs.pool_slot < 0 ||
++                        vs.slab_slot >= 0 || copying_[(size_t)v] || !file_ok_[(size_t)v])
++                        continue;
++                    const MoveUnit& mv = plan_->units[(size_t)v];
++                    if (mv.layer < 0 || (size_t)mv.layer >= layer_file_.size() ||
++                        layer_file_[(size_t)mv.layer] + align_up(vs.bytes, RAD_ALIGN_UNIT) > file_cap_)
++                        continue;
++                    const float h = heat ? heat->heat(v) : 0.0f;
++                    if (victim < 0 || h < best_heat) {
++                        victim = v;
++                        best_heat = h;
++                    }
++                }
++                if (victim >= 0) {
++                    UnitState& vs = unit_[(size_t)victim];
++                    const MoveUnit& mv = plan_->units[(size_t)victim];
++                    for (size_t k = 0; k < mv.weights.size(); ++k)
++                        res_.publish(mv.weights[k], zero_region_);
++                    g = vs.pool_slot;
++                    vs.pool_slot = -1;
++                    vs.tier = Tier::SSD;
++                    vs.site = Site::DeviceStaged;
++                    layer_file_[(size_t)mv.layer] += align_up(vs.bytes, RAD_ALIGN_UNIT);
++                    if (heat) {
++                        heat->set_tier(victim, Tier::SSD);
++                        heat->set_movable(victim, false);
++                        heat->set_busy(victim, false);
++                    }
++                    ++stats_.pool_evictions;
++                }
++            }
+             if (to >= 0) {
+                 note_write(cp.slot_ptr(to), us.bytes);
+                 if (const int rc = rad_memcpy_async(cp.slot_ptr(to), cp.slot_ptr(from), us.bytes, mover_);

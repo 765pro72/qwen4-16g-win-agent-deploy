@@ -1,0 +1,10 @@
+*.rad
+*.gguf
+*.bin
+*.log
+*.bak
+__pycache__/
+.env
+disk-tier/
+kv-swap/
+expert_stats_user.json

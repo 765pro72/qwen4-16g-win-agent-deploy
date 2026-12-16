@@ -1,0 +1,67 @@
+# DSH NEXT `cordis.patch.yml` 示例配置
+# 复制或合并到你的 `%USERPROFILE%\.dsh\profiles\desktop\cordis.patch.yml` 中
+#
+# 核心原理：DSH NEXT 内置 compaction-basic 的触发公式为：
+#   trigger = floor(min(contextWindow * 0.8, contextWindow - 65536))
+# 因此：
+#   - 设为 139264 -> 在 73,728 (~72K) 自动触发压缩，保留 24K (72K -> 96K) 给当轮思考与输出
+#   - 设为 122880 -> 在 57,344 (~56K) 自动触发压缩，保留 24K (56K -> 80K) 给当轮思考与输出
+
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: brilliance-local
+    model: qwen4-64k-fast
+    reasoningEffort: xhigh
+
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      brilliance-local:
+        displayName: Brilliance Qwen4 DFlash2
+        api: openai-completions
+        baseURL: http://127.0.0.1:18338/v1
+        streamIdleTimeoutMs: 1800000
+        timeoutMs: 1800000
+        models:
+          - id: qwen4-64k-fast
+            name: Qwen4-35B DFlash2 96K 零Miss满速版 (72K自动压)
+            contextWindow: 139264
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              minimal: minimal
+              low: low
+              medium: high
+              high: high
+              xhigh: xhigh
+              max: xhigh
+          - id: qwen4-256k-fast
+            name: Qwen4-35B DFlash2 256K 极速版 (NVMe KV)
+            contextWindow: 262144
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              minimal: minimal
+              low: low
+              medium: high
+              high: high
+              xhigh: xhigh
+              max: xhigh
+          - id: qwen4-512k-long
+            name: Qwen4-35B DFlash2 512K 超长版 (热切~9s)
+            contextWindow: 524288
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              minimal: minimal
+              low: low
+              medium: high
+              high: high
+              xhigh: xhigh
+              max: xhigh
+        apiKeyEnv: KVMEM_LOCAL_API_KEY
