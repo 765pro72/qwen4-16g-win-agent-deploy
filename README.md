@@ -45,10 +45,15 @@ qwen4-16g-win-agent-deploy/
 │   ├── radiance-96k.yaml           # 默认推荐：96K 纯显存零换页配置（对应 72K 压缩）
 │   ├── radiance-80k.yaml           # 极限满速：80K 纯显存零换页配置（32G 内存最易达成 RAM store 0 B）
 │   ├── radiance-256k.yaml          # 热切长文档档：256K + NVMe 固态 KV 镜像
-│   └── radiance-512k.yaml          # 热切超长档：512K + NVMe 固态 KV 镜像
+│   ├── radiance-512k.yaml          # 热切超长档：512K + NVMe 固态 KV 镜像
+│   └── expert_stats_full_off.json  # MoE 专家热度统计预设
 ├── router/
 │   ├── brilliance_router.py        # 本地智能路由（18338->18339、9s热切、15m闲置卸载、防复读采样兜底）
-│   └── START-BRILLIANCE.bat        # 一键启动/重启脚本（自动清理残留进程，杜绝双开 OOM）
+│   ├── START-BRILLIANCE.bat        # 一键启动/重启脚本（自动清理残留进程，杜绝双开 OOM）
+│   └── STOP-BRILLIANCE.bat         # 一键彻底停止路由与引擎、释放 100% 显存与内存
+├── tools/
+│   ├── dsh_web_mcp.py              # 本地联网搜索/抓取 MCP 服务源码
+│   └── bench_real_ab.py            # 长上下文与大海捞针实测基准脚本（对照真实 Agent 负载）
 ├── dsh/
 │   ├── cordis.patch.example.yml    # DSH NEXT 模型接入与 72K 精准压缩配置模板
 │   └── AGENTS.example.md           # 长任务防遗忘 HANDOFF.md + 子代理分工规则模板
@@ -77,7 +82,7 @@ qwen4-16g-win-agent-deploy/
 - Windows Python `HTTPServer` 默认允许端口复用，直接双击重开会与旧进程抢显存撞 OOM。本脚本在启动前自动精准清理旧的 `brilliance_router.py` 和 `radiance-patched.exe`，等待 2 秒释放显存后再拉起唯一实例。
 
 ### 3. 上游 C++ Bug 修复 [`patches/01-upstream-3-bugfixes.patch`](patches/01-upstream-3-bugfixes.patch)
-针对 `Brilliance v2026.12.14`（`61ef505`）修复了 3 处真实踩出来的底层问题：
+针对 `Brilliance v2026.12.14`（`61ef505`）修复了 3 处真实踩出来的底层问题（已同步提交至上游 Issue：[#34](https://github.com/adamczhang/Brilliance/issues/34)）：
 1. **`win/device/hipnative.cpp:2295`**：Windows AMD HIP（`gfx1201`）在 `copy_kernels()` 为 false 且遇到多段拷贝（`n > 1`）时漏走 `brl_hip_copy_ranges`。
 2. **`core/kvstream/stage.cpp`**：`kvstream_enter` 从 staged 返回 ring 时无条件清空 KV 驻留映射表，导致多轮小工具调用产生大量误判 Miss；新增按 group 追踪的 `staged_dirty` 标记修复。
 3. **`core/place/mover.cpp:2548`**：当显存 slab 与固定内存池同时占满（`to < 0 && g < 0`）时 `Mover::reclaim` 缺少回退路径；新增 Fallback A（淘汰已有固定内存副本的最冷显存单元）与 Fallback B（将冷单元退回 SSD 释放固定内存槽位）。
