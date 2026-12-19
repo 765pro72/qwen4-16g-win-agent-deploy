@@ -1,8 +1,21 @@
+**中文** | [English](README_EN.md)
+
 # 单卡 16GB 显存 Windows 主力机跑 Qwen4-35B-A3B 重度 Agent 实战部署方案（v2.0）
 
 > **拒绝“空载跑分 / 纸面 1M 上下文”的假大空套路**——这是一套针对 **Windows 11 + 单张 16GB AMD 显卡（RX 9070 XT）+ 带核显 CPU（i5-14600K / UHD 770）+ 32GB 内存（48GB 就绪）** 打磨的全自动实战部署套件。
 >
 > **v2.0 核心进化**：在 **零降智（`IQ4R-V4 + i8 KV`）**、**`0 hipError`** 前提下，达成 **稳态 `263 tok/s` / 长代码 `290.88 tok/s`**、**`qwen4-worker` + `qwen4-chat` 双核 ~9s 热切**、**`Hy-MT3-1.8B` 翻译 `184.65 tok/s`（0.28s 秒出）** 以及 **`Qwen4 ↔ Hy-MT3 ↔ 游戏` 三向全自动让位**。
+
+---
+
+## 实拍界面截图
+
+| 路由控制面（`/control`） | Radiance 实时硬件监控（`/`） |
+| :---: | :---: |
+| ![路由控制面](docs/screenshots/01-router-dashboard.png) | ![Radiance 监控面板](docs/screenshots/02-radiance-monitor.png) |
+
+![i5-12600KF 速度曲线](docs/screenshots/03-12600kf-speed-curve.png)
+*早期 `i5-12600KF` 基准真实速度曲线（原始日志与 JSON 见 [`docs/benchmarks_12600kf_raw.md`](docs/benchmarks_12600kf_raw.md)）。*
 
 ---
 
