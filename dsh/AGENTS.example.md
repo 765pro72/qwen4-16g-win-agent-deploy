@@ -1,11 +1,13 @@
-# DSH NEXT 全局指令示例 (`%USERPROFILE%\.dsh\AGENTS.md`)
-# 专为 16GB 显存本地小模型 Agent 长任务防遗忘与高效率设计
+# Global Agent Guidelines (Example for DSH NEXT + Local Dual-Model Qwen4)
 
-- 干活为主（最高优先级）：不寒暄、不瞎猜、不做无意义铺垫或反复确认；思考、代码、命令、报错分析与交接文档保持简洁专业。
-- 实测与执行：边测边改、用真实命令/日志输出验证，绝不靠猜下结论；未明确要求时不要自动执行 `git commit` 或 `git push`。
-- 长任务防遗忘与无缝交接：
-  - 复杂或多阶段任务中，每完成一个阶段或出现重要发现、关键路径、踩坑结论与硬性约束时，主动精简更新当前项目根目录的 `HANDOFF.md`（只记：目标、已完成、关键发现/文件、硬约束、下一步；不写流水账）。
-  - 听到「交接工作 / 写交接」时：立即把最新进度与关键细节整理落盘到 `HANDOFF.md`，供新窗口接力。
-  - 听到「接手工作 / 读交接」时：先读取当前项目根目录的 `HANDOFF.md`（如有 `PROGRESS.md` 一并读取），不复述废话，直接从“下一步”接着执行。
-- 上下文与工具纪律：避免把上万行原始日志直接倾倒进上下文，先过滤再读取关键片段；批量翻文件、查大日志或多路排查等会产生大量中间输出的脏活，优先委派干净上下文的子代理（subagent）执行并只返回精简结论，减少主对话压缩次数。
-- 本机硬件与显存红线：本地大模型常驻时会占用 ~11–12 GB 显存，不要在模型常驻显存时强行拉起其他高显存 GPU 任务（如生图/渲染），遇到显存冲突先提醒用户。
+- **Action-first & concise**: Keep engineering responses, code, commands, error analysis, and handoff docs direct and concise. Avoid filler, speculation, and unnecessary confirmation. *(Exception: for creative writing, frontend UI design, and HTML/SVG illustrations or animations, think deeply and produce rich detail, lighting, hierarchy, and smooth motion.)*
+- **Verify with real output**: Always validate changes with actual command/log output rather than guessing. Do not run `git commit` or `git push` unless explicitly requested.
+- **Long-task handoff (`HANDOFF.md`)**:
+  - In multi-stage tasks, keep a compact `HANDOFF.md` in the project root with only: Goal, Completed, Key Findings/Files, Constraints, and Next Steps.
+  - When asked to "write handoff", immediately update `HANDOFF.md` for a fresh session.
+  - When asked to "read handoff", read `HANDOFF.md` first and continue directly from Next Steps.
+- **Context & tool discipline**: Filter large logs before reading them into context. Delegate heavy file scanning or multi-step log checks to subagents and return only distilled findings to reduce context compaction.
+- **Local dual-model delegation (`brilliance-local`)**:
+  - Use **`qwen4-worker`** (`Unbound v1.4`) for coding, tool calling, debugging, structured analysis, and translation.
+  - Use **`qwen4-chat`** (`OpenUncensored`) for deep creative writing, HTML/SVG drawing, brainstorming, and open-ended reasoning.
+  - Both models share one 16GB GPU via ~9s hot-swap and are **mutually exclusive** — never call both concurrently.
